@@ -6,9 +6,7 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Environment
-import android.provider.DocumentsContract
 import android.provider.MediaStore
-import java.net.URLDecoder
 import com.mj.ringtone.contract.AudioItem
 import java.io.File
 import org.json.JSONArray
@@ -24,11 +22,9 @@ class LibraryScanner(context: Context) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    // v3 cache: carries modifiedMs and time-desc order; old v2 (title order) ignored.
-    private val cacheFile = File(appContext.filesDir, "library_cache_v3.json")
+    private val cacheFile = File(appContext.filesDir, "library_cache_v2.json")
 
     @Volatile private var memory: List<AudioItem>? = null
-    @Volatile private var memoryModified: Map<Long, Long> = emptyMap()
     @Volatile var lastScanAtMs: Long = 0L
         private set
 
@@ -38,8 +34,7 @@ class LibraryScanner(context: Context) {
         memory?.let { return it }
         val disk = readDiskCache() ?: return null
         memory = disk.first
-        memoryModified = disk.second
-        lastScanAtMs = disk.third
+        lastScanAtMs = disk.second
         return disk.first
     }
 
@@ -47,106 +42,49 @@ class LibraryScanner(context: Context) {
     @Synchronized
     fun scanFresh(): List<AudioItem> {
         val media = scanMediaStoreAudio()
-        val knownPaths = media.mapNotNull { it.third }.toHashSet()
+        val knownPaths = media.mapNotNull { it.second }.toHashSet()
         val knownKeys = media.map { keyOf(it.first) }.toHashSet()
         val extra = scanExtraFolders(knownPaths, knownKeys)
-        val merged = (media + extra).distinctBy { it.first.uri.toString() }
-        // v3: newest first (modified time desc), title only as tiebreak.
-        val sorted = merged.sortedWith(
-            compareByDescending<Pair<AudioItem, Long>> { it.second }
-                .thenBy { it.first.title.lowercase() }
-        )
-        val all = sorted.map { it.first }
+        val all = (media.map { it.first } + extra)
+            .distinctBy { it.uri.toString() }
+            .sortedBy { it.title.lowercase() }
         memory = all
-        memoryModified = sorted.associate { it.first.id to it.second }
         lastScanAtMs = System.currentTimeMillis()
-        writeDiskCache(all, memoryModified, lastScanAtMs)
+        writeDiskCache(all, lastScanAtMs)
         return all
     }
 
     fun invalidate() {
-        synchronized(this) {
-            memory = null; memoryModified = emptyMap(); lastScanAtMs = 0L
-            // v3: also drop disk cache, else cached() resurrects the old
-            // list and a just-added manual path appears to do nothing.
-            runCatching { cacheFile.delete() }
-        }
+        synchronized(this) { memory = null; lastScanAtMs = 0L }
     }
 
     // ---------------- custom scan paths (settings UI) ----------------
 
-    /** Persisted manual scan paths, in the order the user added them. */
-    fun customScanPaths(): List<String> {
-        val raw = prefs.getString(KEY_CUSTOM_PATHS_JSON, null)
-        if (raw != null) {
-            return try {
-                val arr = JSONArray(raw)
-                List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
-            } catch (_: Throwable) { emptyList() }
-        }
-        // Migrate v2 StringSet (unordered) on first read.
-        val old = prefs.getStringSet(KEY_CUSTOM_PATHS, emptySet())!!.sorted()
-        if (old.isNotEmpty()) saveCustomScanPaths(old)
-        return old
-    }
+    fun customScanPaths(): List<String> =
+        prefs.getStringSet(KEY_CUSTOM_PATHS, emptySet())!!.sorted()
 
-    private fun saveCustomScanPaths(paths: List<String>) {
-        // commit(), not apply(): apply() is async and a process kill right
-        // after adding a path in settings lost it (v2 bug report).
-        prefs.edit().putString(KEY_CUSTOM_PATHS_JSON, JSONArray(paths).toString())
-            .remove(KEY_CUSTOM_PATHS).commit()
-    }
-
-    /**
-     * Normalize + persist a manual path. Accepts plain paths, file:// URIs,
-     * /sdcard/... shorthand and SAF content:// tree URIs from a folder
-     * picker. Scoped storage makes File.exists() false for other apps'
-     * folders on Android 13+, so an absolute /storage path is accepted and
-     * resolved at scan time (direct walk, else MediaStore DATA prefix).
-     * Returns false only for empty/garbage input.
-     */
+    /** Returns false if path does not exist. Caller should refresh after. */
     fun addCustomScanPath(path: String): Boolean {
-        val normalized = normalizePath(path) ?: return false
-        val list = customScanPaths().toMutableList()
-        if (normalized !in list) list.add(normalized)
-        saveCustomScanPaths(list)
+        val f = File(path.trim())
+        if (!f.exists()) return false
+        val set = customScanPaths().toMutableSet()
+        set.add(f.absolutePath)
+        prefs.edit().putStringSet(KEY_CUSTOM_PATHS, set).apply()
         invalidate()
         return true
     }
 
     fun removeCustomScanPath(path: String) {
-        val normalized = normalizePath(path) ?: path
-        saveCustomScanPaths(customScanPaths().filter { it != normalized && it != path })
+        val set = customScanPaths().toMutableSet()
+        set.remove(path)
+        prefs.edit().putStringSet(KEY_CUSTOM_PATHS, set).apply()
         invalidate()
-    }
-
-    private fun normalizePath(raw: String): String? {
-        var p = raw.trim().trim('"', '\'')
-        if (p.isEmpty()) return null
-        if (p.startsWith("content://")) return p
-        if (p.startsWith("file://")) {
-            p = try { URLDecoder.decode(Uri.parse(p).path ?: return null, "UTF-8") }
-                catch (_: Throwable) { return null }
-        }
-        if (p == "/sdcard" || p.startsWith("/sdcard/")) {
-            p = "/storage/emulated/0" + p.removePrefix("/sdcard")
-        }
-        if (!p.startsWith("/")) return null
-        if (p.length > 1) p = p.trimEnd('/')
-        return p
     }
 
     // ---------------- MediaStore (audio only) ----------------
 
-    /**
-     * Items with modified time (ms) and DATA path (for dedupe).
-     * v3: DATE_MODIFIED DESC from the provider; no cursor.use lambda and
-     * no continue inside it (Kotlin 2.0.20 experimental-feature error) --
-     * plain try/finally + if-guards.
-     */
-    private fun scanMediaStoreAudio(
-        pathPrefix: String? = null
-    ): List<Triple<AudioItem, Long, String?>> {
+    /** Returns items paired with their DATA path (for dedupe), path may be null. */
+    private fun scanMediaStoreAudio(): List<Pair<AudioItem, String?>> {
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
@@ -157,86 +95,65 @@ class LibraryScanner(context: Context) {
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.ARTIST,
             "bucket_display_name",
-            MediaStore.MediaColumns.DATA,
-            MediaStore.MediaColumns.DATE_MODIFIED,
-            MediaStore.MediaColumns.DATE_ADDED
+            MediaStore.MediaColumns.DATA
         )
-        var selection = "${MediaStore.Audio.Media.DURATION} > 1000 AND " +
+        // Damaged/placeholder rows: no duration or tiny size. Video never queried.
+        val selection = "${MediaStore.Audio.Media.DURATION} > 1000 AND " +
             "${MediaStore.MediaColumns.SIZE} > 10240 AND " +
             "${MediaStore.MediaColumns.MIME_TYPE} LIKE 'audio/%'"
-        var args: Array<String>? = null
-        if (pathPrefix != null) {
-            selection += " AND ${MediaStore.MediaColumns.DATA} LIKE ?"
-            args = arrayOf(pathPrefix.trimEnd('/') + "/%")
-        }
         val cursor = try {
             appContext.contentResolver.query(
-                collection, projection, selection, args,
-                MediaStore.MediaColumns.DATE_MODIFIED + " DESC"
+                collection, projection, selection, null,
+                MediaStore.MediaColumns.TITLE + " COLLATE NOCASE ASC"
             )
         } catch (_: Throwable) { null } ?: return emptyList()
 
-        val out = ArrayList<Triple<AudioItem, Long, String?>>()
-        try {
-            fun idx(name: String) = cursor.getColumnIndex(name)
+        val out = ArrayList<Pair<AudioItem, String?>>()
+        cursor.use { c ->
+            fun idx(name: String) = c.getColumnIndex(name)
             val iId = idx(MediaStore.MediaColumns._ID)
-            if (iId >= 0) {
-                val iTitle = idx(MediaStore.MediaColumns.TITLE)
-                val iName = idx(MediaStore.MediaColumns.DISPLAY_NAME)
-                val iMime = idx(MediaStore.MediaColumns.MIME_TYPE)
-                val iSize = idx(MediaStore.MediaColumns.SIZE)
-                val iDur = idx(MediaStore.Audio.Media.DURATION)
-                val iArtist = idx(MediaStore.Audio.Media.ARTIST)
-                val iBucket = idx("bucket_display_name")
-                val iData = idx(MediaStore.MediaColumns.DATA)
-                val iModified = idx(MediaStore.MediaColumns.DATE_MODIFIED)
-                val iAdded = idx(MediaStore.MediaColumns.DATE_ADDED)
-                fun str(i: Int) =
-                    if (i >= 0 && !cursor.isNull(i)) cursor.getString(i)?.trim().orEmpty() else ""
-                fun lng(i: Int) = if (i >= 0 && !cursor.isNull(i)) cursor.getLong(i) else 0L
+            if (iId < 0) return emptyList()
+            val iTitle = idx(MediaStore.MediaColumns.TITLE)
+            val iName = idx(MediaStore.MediaColumns.DISPLAY_NAME)
+            val iMime = idx(MediaStore.MediaColumns.MIME_TYPE)
+            val iSize = idx(MediaStore.MediaColumns.SIZE)
+            val iDur = idx(MediaStore.Audio.Media.DURATION)
+            val iArtist = idx(MediaStore.Audio.Media.ARTIST)
+            val iBucket = idx("bucket_display_name")
+            val iData = idx(MediaStore.MediaColumns.DATA)
+            fun str(i: Int) = if (i >= 0 && !c.isNull(i)) c.getString(i)?.trim().orEmpty() else ""
+            fun lng(i: Int) = if (i >= 0 && !c.isNull(i)) c.getLong(i) else 0L
 
-                while (cursor.moveToNext()) {
-                    val duration = lng(iDur)
-                    val size = lng(iSize)
-                    val dataPath = str(iData)
-                    val name = str(iName).ifEmpty { File(dataPath).name }
-                    val ext = name.substringAfterLast('.', "").lowercase()
-                    val title = str(iTitle).ifEmpty { name.substringBeforeLast('.') }
-                    val damaged = duration <= 1000L || size <= 10240L ||
-                        ext in VIDEO_EXTS || ext in ENCRYPTED_EXTS ||
-                        (ext.isNotEmpty() && ext !in AUDIO_EXTS) || title.isEmpty()
-                    if (!damaged) {
-                        val artist = str(iArtist).takeUnless { it == "<unknown>" }.orEmpty()
-                        val folder = str(iBucket).ifEmpty {
-                            File(dataPath).parentFile?.name.orEmpty()
-                        }
-                        val id = cursor.getLong(iId)
-                        // DATE_MODIFIED/ADDED are seconds since epoch.
-                        val modifiedMs = maxOf(lng(iModified), lng(iAdded)) * 1000L
-                        out.add(
-                            Triple(
-                                AudioItem(
-                                    id = id,
-                                    uri = ContentUris.withAppendedId(collection, id),
-                                    title = title,
-                                    artist = artist,
-                                    durationMs = duration,
-                                    sizeBytes = size,
-                                    folder = folder,
-                                    format = ext.ifEmpty {
-                                        str(iMime).substringAfter('/')
-                                    }.uppercase(),
-                                    isVideo = false
-                                ),
-                                modifiedMs,
-                                dataPath.takeIf { it.isNotEmpty() }
-                            )
-                        )
-                    }
+            while (c.moveToNext()) {
+                val duration = lng(iDur)
+                val size = lng(iSize)
+                if (duration <= 1000L || size <= 10240L) continue // damaged
+                val dataPath = str(iData)
+                val name = str(iName).ifEmpty { File(dataPath).name }
+                val ext = name.substringAfterLast('.', "").lowercase()
+                if (ext in VIDEO_EXTS || ext in ENCRYPTED_EXTS) continue
+                if (ext.isNotEmpty() && ext !in AUDIO_EXTS) continue
+                val title = str(iTitle).ifEmpty { name.substringBeforeLast('.') }
+                    .ifEmpty { continue }
+                val artist = str(iArtist).takeUnless { it == "<unknown>" }.orEmpty()
+                val folder = str(iBucket).ifEmpty {
+                    File(dataPath).parentFile?.name.orEmpty()
                 }
+                val id = c.getLong(iId)
+                out.add(
+                    AudioItem(
+                        id = id,
+                        uri = ContentUris.withAppendedId(collection, id),
+                        title = title,
+                        artist = artist,
+                        durationMs = duration,
+                        sizeBytes = size,
+                        folder = folder,
+                        format = ext.ifEmpty { str(iMime).substringAfter('/') }.uppercase(),
+                        isVideo = false
+                    ) to dataPath.takeIf { it.isNotEmpty() }
+                )
             }
-        } finally {
-            cursor.close()
         }
         return out
     }
@@ -246,139 +163,23 @@ class LibraryScanner(context: Context) {
     private fun scanExtraFolders(
         knownPaths: Set<String>,
         knownKeys: Set<String>
-    ): List<Pair<AudioItem, Long>> {
+    ): List<AudioItem> {
         val root = Environment.getExternalStorageDirectory()
-        val fileDirs = (KNOWN_RELATIVE_DIRS.map { File(root, it).absolutePath } +
-            customScanPaths().filter { !it.startsWith("content://") })
-            .distinct()
-        val out = ArrayList<Pair<AudioItem, Long>>()
-        val seenKeys = knownKeys.toMutableSet()
-        fun offer(item: AudioItem, modifiedMs: Long) {
-            if (keyOf(item) !in seenKeys) {
-                seenKeys.add(keyOf(item))
-                out.add(item to modifiedMs)
-            }
-        }
-        for (dirPath in fileDirs) {
-            val dir = File(dirPath)
-            val files = when {
-                dir.isFile -> listOf(dir)
-                dir.isDirectory -> walkAudio(dir, MAX_DEPTH)
-                else -> emptyList()
-            }
-            if (files.isEmpty()) {
-                // Scoped storage: direct walk of another app's folder is
-                // blocked on Android 13+, but MediaStore knows the files.
-                // This is what makes a manual path actually take effect.
-                for (row in scanMediaStoreAudio(pathPrefix = dirPath)) {
-                    if (row.third == null || row.third !in knownPaths) {
-                        offer(row.first, row.second)
-                    }
-                }
-            } else {
-                for (file in files) {
-                    if (file.absolutePath !in knownPaths) {
-                        val item = probeFile(file)
-                        if (item != null) offer(item, file.lastModified())
-                    }
-                }
-            }
-        }
-        // SAF folder-picker paths (content:// tree URIs).
-        for (uriString in customScanPaths().filter { it.startsWith("content://") }) {
-            for (row in scanDocumentTree(Uri.parse(uriString))) {
-                offer(row.first, row.second)
+        val dirs = (KNOWN_RELATIVE_DIRS.map { File(root, it) } +
+            customScanPaths().map { File(it) })
+            .distinctBy { it.absolutePath }
+            .filter { it.exists() }
+        val out = ArrayList<AudioItem>()
+        for (dir in dirs) {
+            val files = if (dir.isFile) listOf(dir) else walkAudio(dir, MAX_DEPTH)
+            for (file in files) {
+                if (file.absolutePath in knownPaths) continue
+                val item = probeFile(file) ?: continue // damaged/unreadable filtered
+                if (keyOf(item) in knownKeys) continue
+                out.add(item)
             }
         }
         return out
-    }
-
-    /** Walk a SAF tree/document URI via DocumentsContract (no extra deps). */
-    private fun scanDocumentTree(treeUri: Uri): List<Pair<AudioItem, Long>> {
-        val out = ArrayList<Pair<AudioItem, Long>>()
-        try {
-            val rootDocId = if (DocumentsContract.isTreeUri(treeUri)) {
-                DocumentsContract.getTreeDocumentId(treeUri)
-            } else {
-                DocumentsContract.getDocumentId(treeUri)
-            }
-            walkDocument(treeUri, rootDocId, MAX_DEPTH, out)
-        } catch (_: Throwable) { /* permission revoked etc: skip */ }
-        return out
-    }
-
-    private fun walkDocument(
-        treeUri: Uri, docId: String, depth: Int,
-        out: MutableList<Pair<AudioItem, Long>>
-    ) {
-        if (depth < 0) return
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_SIZE,
-            DocumentsContract.Document.COLUMN_LAST_MODIFIED
-        )
-        val cursor = try {
-            appContext.contentResolver.query(childrenUri, projection, null, null, null)
-        } catch (_: Throwable) { null } ?: return
-        try {
-            while (cursor.moveToNext()) {
-                val childId = cursor.getString(0) ?: ""
-                val name = cursor.getString(1).orEmpty()
-                val mime = cursor.getString(2).orEmpty()
-                val size = if (cursor.isNull(3)) 0L else cursor.getLong(3)
-                val modified = if (cursor.isNull(4)) 0L else cursor.getLong(4)
-                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    walkDocument(treeUri, childId, depth - 1, out)
-                } else {
-                    val ext = name.substringAfterLast('.', "").lowercase()
-                    if (ext in AUDIO_EXTS && size > 10240L && childId.isNotEmpty()) {
-                        val docUri = DocumentsContract
-                            .buildDocumentUriUsingTree(treeUri, childId)
-                        val item = probeUri(docUri, name, size)
-                        if (item != null) out.add(item to modified)
-                    }
-                }
-            }
-        } finally {
-            cursor.close()
-        }
-    }
-
-    private fun probeUri(uri: Uri, name: String, size: Long): AudioItem? {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(appContext, uri)
-            val duration = retriever
-                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
-            if (duration <= 1000L) {
-                null
-            } else {
-                AudioItem(
-                    id = -(uri.toString().hashCode().toLong() and 0x7fffffffL) - 1L,
-                    uri = uri,
-                    title = retriever
-                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                        ?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: name.substringBeforeLast('.'),
-                    artist = retriever
-                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                        ?.trim()?.takeUnless { it == "<unknown>" }.orEmpty(),
-                    durationMs = duration,
-                    sizeBytes = size,
-                    folder = "手动路径",
-                    format = name.substringAfterLast('.', "").uppercase(),
-                    isVideo = false
-                )
-            }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { retriever.release() }
-        }
     }
 
     private fun walkAudio(dir: File, depth: Int): List<File> {
@@ -403,29 +204,26 @@ class LibraryScanner(context: Context) {
             val duration = retriever
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
-            if (duration <= 1000L) {
-                null // damaged / not really audio
-            } else {
-                val title = retriever
-                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                    ?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: file.nameWithoutExtension
-                val artist = retriever
-                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                    ?.trim()?.takeUnless { it == "<unknown>" }.orEmpty()
-                AudioItem(
-                    // Stable negative id: cannot collide with MediaStore ids.
-                    id = -(file.absolutePath.hashCode().toLong() and 0x7fffffffL) - 1L,
-                    uri = Uri.fromFile(file),
-                    title = title,
-                    artist = artist,
-                    durationMs = duration,
-                    sizeBytes = file.length(),
-                    folder = file.parentFile?.name.orEmpty(),
-                    format = file.extension.uppercase(),
-                    isVideo = false
-                )
-            }
+            if (duration <= 1000L) return null // damaged / not really audio
+            val title = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?: file.nameWithoutExtension
+            val artist = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?.trim()?.takeUnless { it == "<unknown>" }.orEmpty()
+            AudioItem(
+                // Stable negative id: cannot collide with MediaStore ids.
+                id = -(file.absolutePath.hashCode().toLong() and 0x7fffffffL) - 1L,
+                uri = Uri.fromFile(file),
+                title = title,
+                artist = artist,
+                durationMs = duration,
+                sizeBytes = file.length(),
+                folder = file.parentFile?.name.orEmpty(),
+                format = file.extension.uppercase(),
+                isVideo = false
+            )
         } catch (_: Throwable) {
             null
         } finally {
@@ -438,7 +236,7 @@ class LibraryScanner(context: Context) {
 
     // ---------------- disk cache ----------------
 
-    private fun writeDiskCache(items: List<AudioItem>, modified: Map<Long, Long>, atMs: Long) {
+    private fun writeDiskCache(items: List<AudioItem>, atMs: Long) {
         try {
             val arr = JSONArray()
             for (it in items) {
@@ -447,7 +245,6 @@ class LibraryScanner(context: Context) {
                     put("title", it.title); put("artist", it.artist)
                     put("durationMs", it.durationMs); put("sizeBytes", it.sizeBytes)
                     put("folder", it.folder); put("format", it.format)
-                    put("modifiedMs", modified[it.id] ?: 0L)
                 })
             }
             val root = JSONObject().apply { put("at", atMs); put("items", arr) }
@@ -457,13 +254,12 @@ class LibraryScanner(context: Context) {
         } catch (_: Throwable) { /* cache is best-effort */ }
     }
 
-    private fun readDiskCache(): Triple<List<AudioItem>, Map<Long, Long>, Long>? {
+    private fun readDiskCache(): Pair<List<AudioItem>, Long>? {
         return try {
             if (!cacheFile.exists()) return null
             val root = JSONObject(cacheFile.readText())
             val arr = root.getJSONArray("items")
             val items = ArrayList<AudioItem>(arr.length())
-            val modified = HashMap<Long, Long>()
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 items.add(
@@ -479,11 +275,8 @@ class LibraryScanner(context: Context) {
                         isVideo = false
                     )
                 )
-                modified[o.getLong("id")] = o.optLong("modifiedMs", 0L)
             }
-            // Keep time-desc even if an older cache slipped through.
-            val order = items.sortedByDescending { modified[it.id] ?: 0L }
-            Triple(order, modified, root.optLong("at", 0L))
+            items to root.optLong("at", 0L)
         } catch (_: Throwable) {
             null
         }
@@ -492,7 +285,6 @@ class LibraryScanner(context: Context) {
     companion object {
         private const val PREFS = "yinfang_library"
         private const val KEY_CUSTOM_PATHS = "custom_scan_paths"
-        private const val KEY_CUSTOM_PATHS_JSON = "custom_scan_paths_json"
         private const val MAX_DEPTH = 4
 
         private val AUDIO_EXTS = setOf(
@@ -510,12 +302,7 @@ class LibraryScanner(context: Context) {
             "netease/cloudmusic/Music", "netease/cloudmusic/Download",
             "CloudMusic", "Music/CloudMusic",
             "QQMusic", "qqmusic/download", "Tencent/QQMusic", "Music/QQMusic",
-            "Music", "Download",
-            // Android/data locations (walk may be blocked; MediaStore
-            // prefix fallback in scanExtraFolders covers these).
-            "Android/data/com.netease.cloudmusic/files/Music",
-            "Android/data/com.kugou.android/files/kgmusic/download",
-            "Android/data/com.tencent.qqmusic/files/QQMusic"
+            "Music", "Download"
         )
     }
 }

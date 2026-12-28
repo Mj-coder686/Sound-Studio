@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
+import com.mj.ringtone.AudioEngine
+import com.mj.ringtone.AudioTrimmer
 import com.mj.ringtone.GroupStore
 import com.mj.ringtone.RingtoneSetter
 import com.mj.ringtone.contract.AudioItem
@@ -73,21 +75,12 @@ class RingtoneRepositoryImpl(context: Context) : RingtoneRepository {
     fun customScanPaths(): List<String> = scanner.customScanPaths()
     fun addCustomScanPath(path: String): Boolean {
         val ok = scanner.addCustomScanPath(path)
-        if (ok) forceRescan()
+        if (ok) refreshInBackground(force = true)
         return ok
     }
     fun removeCustomScanPath(path: String) {
         scanner.removeCustomScanPath(path)
-        forceRescan()
-    }
-
-    /** v3: queued behind any in-flight scan (scanner is synchronized),
-     *  never swallowed by the refreshing flag; cache was invalidated, so
-     *  the next scanLibrary() also rescans and sees the new path. */
-    private fun forceRescan() {
-        scope.launch(Dispatchers.IO) {
-            try { scanner.scanFresh() } catch (_: Throwable) { }
-        }
+        refreshInBackground(force = true)
     }
 
     private fun refreshInBackground(force: Boolean = false) {
@@ -261,30 +254,33 @@ class RingtoneRepositoryImpl(context: Context) : RingtoneRepository {
             val result = runCatching {
                 val sel = request.selection
                 require(sel.endMs > sel.startMs) { "选区无效：结束时间必须大于开始时间" }
-                // v3: internal filesDir (external dir is slower / may be
-                // unavailable); setAsDefault copies out to public folders.
-                // "Save only" also works: returned file Uri is the export.
-                val dir = File(appContext.filesDir, "Ringtones")
+                val dir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "Ringtones")
                 dir.mkdirs()
-                val base = uniqueBase(dir, sanitizeBaseName(request.fileName, request.item.title))
+                val outFile = uniqueFile(dir, sanitizeFileName(request.fileName, request.item.title))
                 val fadeInMs = (sel.fadeInSec.coerceAtLeast(0f) * 1000f).toLong()
                 val fadeOutMs = (sel.fadeOutSec.coerceAtLeast(0f) * 1000f).toLong()
-                // FastExporter: whole-file stream copy / AAC sample copy /
-                // MP3 raw-frame copy (no re-encode), else optimized
-                // transcode; progress is real, not stuck at 0.1f.
-                val outFile = FastExporter.export(
-                    context = appContext,
-                    sourceUri = request.item.uri,
-                    sourceFormat = request.item.format,
-                    sourceDurationMs = request.item.durationMs,
-                    startMs = sel.startMs,
-                    endMs = sel.endMs,
-                    fadeInMs = fadeInMs,
-                    fadeOutMs = fadeOutMs,
-                    outBase = base,
-                    onProgress = { _exportProgress.value = it }
-                )
+                // Fast path: AAC source + no fade = sample copy, no re-encode
+                // (seconds -> near-instant). Any failure falls back to transcode.
+                val fastOk = fadeInMs == 0L && fadeOutMs == 0L &&
+                    request.item.format.uppercase() in setOf("M4A", "AAC") &&
+                    runCatching {
+                        AudioTrimmer.trim(appContext, request.item.uri, sel.startMs, sel.endMs, outFile)
+                        outFile.exists() && outFile.length() > 0
+                    }.getOrDefault(false)
+                if (!fastOk) {
+                    _exportProgress.value = 0.1f
+                    AudioEngine.transcodeTrim(
+                        context = appContext,
+                        sourceUri = request.item.uri,
+                        startMs = sel.startMs,
+                        endMs = sel.endMs,
+                        fadeInMs = fadeInMs,
+                        fadeOutMs = fadeOutMs,
+                        outputFile = outFile
+                    )
+                }
                 _exportProgress.value = 1f
+                // Group stores source item ids; exported file has no MediaStore id yet.
                 request.saveToGroup?.takeIf { it.isNotBlank() }?.let { group ->
                     groupStore.createGroup(group)
                     groupStore.addToGroup(group, request.item.id)
@@ -325,14 +321,14 @@ class RingtoneRepositoryImpl(context: Context) : RingtoneRepository {
         SoundType.ALARM -> RingtoneSetter.SoundType.ALARM
     }
 
-    private fun sanitizeBaseName(raw: String, fallbackTitle: String): String {
-        return raw.trim().ifEmpty { "${fallbackTitle.trim()}_铃声" }
+    private fun sanitizeFileName(raw: String, fallbackTitle: String): String {
+        val base = raw.trim().ifEmpty { "${fallbackTitle.trim()}_铃声" }
             .removeSuffix(".m4a").removeSuffix(".M4A")
-            .removeSuffix(".mp3").removeSuffix(".MP3")
-            .replace(Regex("[\\/:*?\"<>|\\p{Cntrl}]+"), "_")
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]+"), "_")
             .replace(Regex("\\s+"), " ")
             .take(80)
             .ifBlank { "铃声_${System.currentTimeMillis()}" }
+        return "$base.m4a"
     }
 
     companion object {
@@ -340,16 +336,15 @@ class RingtoneRepositoryImpl(context: Context) : RingtoneRepository {
         private const val CACHE_TTL_MS = 5 * 60 * 1000L
     }
 
-    /** Unique base (no extension); FastExporter appends the real one. */
-    private fun uniqueBase(dir: File, baseName: String): File {
-        var candidate = baseName
+    private fun uniqueFile(dir: File, displayName: String): File {
+        var target = File(dir, displayName)
+        if (!target.exists()) return target
+        val base = displayName.substringBeforeLast('.')
         var counter = 1
-        while (listOf("m4a", "mp3", "flac", "wav", "aac", "ogg")
-                .any { File(dir, "$candidate.$it").exists() }
-        ) {
-            candidate = "${baseName}_$counter"
+        while (target.exists()) {
+            target = File(dir, "${base}_$counter.m4a")
             counter++
         }
-        return File(dir, candidate)
+        return target
     }
 }
